@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -25,9 +26,6 @@ func (s *EHService) FetchGalleryDetail(account *models.AccountSetting, gid, toke
 
 	baseURL := GetBaseURL(account, setting)
 
-	previewPages := make([]PreviewPageDTO, 0)
-	comments := make([]CommentDTO, 0)
-
 	detailURL := fmt.Sprintf("%s/g/%s/%s/?p=0", baseURL, gid, token)
 	req, _ := http.NewRequest("GET", detailURL, nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -39,16 +37,54 @@ func (s *EHService) FetchGalleryDetail(account *models.AccountSetting, gid, toke
 	if err != nil {
 		return nil, fmt.Errorf("获取画廊详情失败")
 	}
+	return parseGalleryDetailResponse(resp, gid, token, baseURL)
+}
+
+func parseGalleryDetailResponse(resp *http.Response, gid, token, baseURL string) (*GalleryDetailResult, error) {
+	previewPages := make([]PreviewPageDTO, 0)
+	comments := make([]CommentDTO, 0)
+
 	if resp.StatusCode != 200 {
 		body := readBodyLimited(resp)
 		resp.Body.Close()
-		if gErr := classifyGalleryUnavailable(body); gErr != nil {
+		if gErr := classifyUnavailableOrSession(body, resp.StatusCode); gErr != nil {
 			return nil, gErr
 		}
 		return nil, fmt.Errorf("获取画廊详情失败（E 站返回 %d）", resp.StatusCode)
 	}
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// 检查 Content-Type：Sad Panda 等风控响应会返回 HTTP 200 + image/gif 等非 HTML 类型
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" &&
+		!strings.Contains(ct, "text/html") && !strings.Contains(ct, "text/plain") {
+		resp.Body.Close()
+		return nil, &ErrEHSession{}
+	}
+
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("读取画廊详情响应失败: %w", readErr)
+	}
+
+	// HTTP 200 同样可能返回 IP 临时封禁、登录页或已移除提示，需先于 HTML 解析拦截
+	if gErr := classifyUnavailableOrSession(string(bodyBytes), resp.StatusCode); gErr != nil {
+		return nil, gErr
+	}
+
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("解析 HTML 失败")
+	}
+
+	title := strings.TrimSpace(doc.Find("#gj").Text())
+	if title == "" {
+		title = strings.TrimSpace(doc.Find("#gn").Text())
+	}
+	subTitle := strings.TrimSpace(doc.Find("#gn").Text())
+	if title == "" {
+		return nil, fmt.Errorf("画廊详情页无效（未解析到标题，可能触发风控或页面结构异常）")
+	}
+
 	// 🟢 校验当前解析页面究竟是大图模式还是小图模式
 	if doc.Find(".gdtm").Length() > 0 {
 		log.Printf("[EH-WARN] 警告：画廊 [%s] 依然处于 gdtm (CSS雪花图) 模式，请检查 CookiePersist 是否生效！", gid)
@@ -56,16 +92,6 @@ func (s *EHService) FetchGalleryDetail(account *models.AccountSetting, gid, toke
 	if doc.Find(".gdtl").Length() == 0 {
 		log.Printf("[EH-WARN] 画廊 [%s] 仍处于 gdtm (小图模式)，请检查 CookiePersist 是否生效", gid)
 	}
-
-	resp.Body.Close()
-	if err != nil {
-		return nil, fmt.Errorf("解析 HTML 失败")
-	}
-	title := strings.TrimSpace(doc.Find("#gj").Text())
-	if title == "" {
-		title = strings.TrimSpace(doc.Find("#gn").Text())
-	}
-	subTitle := strings.TrimSpace(doc.Find("#gn").Text())
 
 	// ── 画廊关系解析（更新检测核心）：父画廊 / 子画廊 / 更新版 ──
 	// 磁盘元数据（ametadata/ComicInfo.xml）不含这些关系，必须从在线详情页 HTML 提取（见 parseGalleryRelations）。

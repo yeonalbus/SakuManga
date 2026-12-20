@@ -136,7 +136,7 @@
       <div class="item-info">
         <div class="item-title">每日 Tag 刷新</div>
         <div class="item-subtext">
-          每天系统本地 {{ setting.refreshHour }}:00 联网核对 E 站画廊，有变动则更新 OnlineTags
+          每天系统本地 {{ setting.refreshHour }}:00 使用 E 站批量接口核对到期画廊（按活跃度与老化状态动态冷却），有变动则更新 OnlineTags
         </div>
       </div>
       <label class="toggle-switch">
@@ -162,8 +162,11 @@
 
     <!-- 手动触发 -->
     <div class="manual-row">
-      <button class="action-btn refresh-btn" :disabled="busy" @click="handleRefresh">
-        <AppIcon name="refresh" :size="15" /> 立即刷新
+      <button class="action-btn refresh-btn" :disabled="busy" @click="handleRefresh(false)">
+        <AppIcon name="refresh" :size="15" /> 立即刷新（到期本子）
+      </button>
+      <button class="action-btn secondary-btn" :disabled="busy" @click="handleRefresh(true)">
+        <AppIcon name="refresh" :size="15" /> 强制全量刷新
       </button>
     </div>
 
@@ -315,12 +318,13 @@ const stopPolling = () => {
   }
 }
 
-const handleRefresh = async () => {
+const handleRefresh = async (force = false) => {
   if (busy.value) return
   busy.value = true
   try {
-    await http('/offline/tags/refresh', { method: 'POST' })
-    toast.info('已开始刷新 Tag，请稍候…')
+    const url = force ? '/offline/tags/refresh?force=1' : '/offline/tags/refresh'
+    await http(url, { method: 'POST' })
+    toast.info(force ? '已开始强制全量刷新 Tag，请稍候…' : '已开始刷新到期 Tag，请稍候…')
     startPolling()
   } catch (e) {
     busy.value = false
@@ -674,6 +678,18 @@ input:checked + .slider:before {
 
 .refresh-btn:not(:disabled):hover {
   background-color: #ff5f75;
+  transform: translateY(-1px);
+}
+
+.secondary-btn {
+  flex: 0 0 auto;
+  background-color: var(--app-input-bg);
+  color: var(--app-text-strong);
+  border: 1px solid var(--app-border-2);
+}
+
+.secondary-btn:not(:disabled):hover {
+  background-color: var(--app-hover-bg, rgba(255, 255, 255, 0.08));
   transform: translateY(-1px);
 }
 

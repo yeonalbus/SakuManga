@@ -60,19 +60,20 @@ func (h *TagMaintainHandler) SaveSetting(c *gin.Context) {
 	c.JSON(http.StatusOK, saved)
 }
 
-// RefreshTags 手动立即刷新 Tag POST /api/v1/offline/tags/refresh
+// RefreshTags 手动立即刷新 Tag POST /api/v1/offline/tags/refresh?force=1
 //
-// 联网逐画廊核对可能耗时较长，采用异步执行并立即返回 202，
+// 联网批量核对可能耗时较长，采用异步执行并立即返回 202，
 // 前端通过 GET /progress 轮询进度（返回 running 期间再次触发返回 409）。
 func (h *TagMaintainHandler) RefreshTags(c *gin.Context) {
 	if h.svc.IsRunning() {
 		c.JSON(http.StatusConflict, gin.H{"error": "已有 Tag 维护任务正在执行，请稍后再试"})
 		return
 	}
+	forceAll := c.Query("force") == "1" || c.Query("force") == "true"
 	go func() {
-		_, _ = h.svc.RefreshAllTags()
+		_, _ = h.svc.RefreshTags(forceAll)
 	}()
-	c.JSON(http.StatusAccepted, gin.H{"ok": true, "type": "refresh"})
+	c.JSON(http.StatusAccepted, gin.H{"ok": true, "type": "refresh", "force": forceAll})
 }
 
 // GetProgress 读取刷新任务进度 GET /api/v1/offline/tags/progress

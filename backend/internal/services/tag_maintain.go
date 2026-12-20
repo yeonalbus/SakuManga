@@ -2,8 +2,11 @@ package services
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,10 +61,19 @@ type TagMaintainProgress struct {
 	StartedAt int64  `json:"startedAt"` // 开始时间戳(ms)
 }
 
+const (
+	defaultTagBatchInterval = 3 * time.Second
+	maxConsecutiveBatchErr  = 3
+)
+
 // TagMaintainService 双轨 Tag 维护服务
 type TagMaintainService struct {
 	db        *gorm.DB
 	ehService *EHService
+
+	// 测试可注入钩子与批次间隔（生产由 NewTagMaintainService 初始化）
+	gdataBatchFn  func(account *models.AccountSetting, refs []GDataGalleryRef, setting *models.EHSetting) ([]GDataItem, error)
+	batchInterval time.Duration
 
 	mu       sync.Mutex
 	progress TagMaintainProgress
@@ -71,9 +83,10 @@ type TagMaintainService struct {
 // NewTagMaintainService 构造 Tag 维护服务
 func NewTagMaintainService(db *gorm.DB, ehService *EHService) *TagMaintainService {
 	return &TagMaintainService{
-		db:        db,
-		ehService: ehService,
-		progress:  TagMaintainProgress{Status: "idle"},
+		db:            db,
+		ehService:     ehService,
+		batchInterval: defaultTagBatchInterval,
+		progress:      TagMaintainProgress{Status: "idle"},
 	}
 }
 
@@ -247,23 +260,86 @@ type TagRefreshResult struct {
 	ElapsedSec          float64 `json:"elapsedSec"`          // 耗时(秒)
 }
 
-// RefreshAllTags 联网刷新全部含 gid 漫画的 OnlineTags
+// calcNextTagRefreshAt 根据本次是否发生变化、本子老化状态与发布时间计算下次刷新时间戳与连续无变化计数。
+// 复用模型现有 AgedStatus 与 PublishedAt，不额外维护第二套老化字段。
+func calcNextTagRefreshAt(c *models.OfflineComic, changed bool, now time.Time) (int64, int) {
+	var baseDays int
+	var newStreak int
+
+	if changed {
+		newStreak = 0
+		baseDays = 1
+	} else {
+		newStreak = c.TagUnchangedStreak + 1
+		var ladder []int
+		switch {
+		case c.AgedStatus || (c.PublishedAt != nil && now.Sub(*c.PublishedAt) > 365*24*time.Hour):
+			ladder = []int{30, 60, 90}
+		case c.PublishedAt != nil && now.Sub(*c.PublishedAt) > 30*24*time.Hour:
+			ladder = []int{7, 14, 30, 60}
+		default:
+			ladder = []int{1, 3, 7, 14, 30}
+		}
+		idx := newStreak - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(ladder) {
+			idx = len(ladder) - 1
+		}
+		baseDays = ladder[idx]
+	}
+
+	// 按 GID/ID 确定性打散 ±10%（小时粒度），避免同批导入本子在同一天集中到期
+	baseHours := baseDays * 24
+	jitterHours := 0
+	if jitterRange := baseHours / 10; jitterRange > 0 {
+		h := fnv.New32a()
+		seed := c.GID
+		if seed == "" {
+			seed = c.ID
+		}
+		_, _ = h.Write([]byte(seed))
+		jitterHours = int(h.Sum32()%uint32(2*jitterRange+1)) - jitterRange
+	}
+	nextAt := now.Add(time.Duration(baseHours+jitterHours) * time.Hour).UnixMilli()
+	return nextAt, newStreak
+}
+
+// RefreshAllTags 联网刷新到期的含 gid 漫画 OnlineTags（兼容旧调用与每日定时调度）
 func (s *TagMaintainService) RefreshAllTags() (*TagRefreshResult, error) {
+	return s.RefreshTags(false)
+}
+
+// RefreshTags 联网批量刷新含 gid 漫画的 OnlineTags。
+// forceAll=false 仅刷新到期本子；forceAll=true 忽略冷却全量刷新（仍跳过 FileMissing 与 RemovedStatus）。
+func (s *TagMaintainService) RefreshTags(forceAll bool) (*TagRefreshResult, error) {
 	if !s.beginRun("refresh") {
 		return nil, fmt.Errorf("已有 Tag 维护任务正在执行，请稍后再试")
 	}
 	defer s.endRun()
-	result, err := s.refreshAllTagsLocked()
-	// Round32：Tag 刷新直接改变 XP 词云的库藏贡献 → 收尾异步全量重建
-	if err == nil {
+	result, err := s.refreshTagsLocked(forceAll)
+	// 仅在本次有实际 tag 变更时异步重建 XP 词云
+	if err == nil && result != nil && result.Updated > 0 {
 		XpRebuildAsync("Tag 刷新")
 	}
 	return result, err
 }
 
-// refreshAllTagsLocked 实际刷新逻辑（调用方须持有 running 锁）
-func (s *TagMaintainService) refreshAllTagsLocked() (*TagRefreshResult, error) {
+func (s *TagMaintainService) fetchGDataBatch(account *models.AccountSetting, refs []GDataGalleryRef, setting *models.EHSetting) ([]GDataItem, error) {
+	if s.gdataBatchFn != nil {
+		return s.gdataBatchFn(account, refs, setting)
+	}
+	if s.ehService == nil {
+		return nil, fmt.Errorf("EHService 未初始化")
+	}
+	return s.ehService.FetchGalleryGDataBatch(account, refs, setting)
+}
+
+// refreshTagsLocked 实际批量刷新逻辑（调用方须持有 running 锁）
+func (s *TagMaintainService) refreshTagsLocked(forceAll bool) (*TagRefreshResult, error) {
 	start := time.Now()
+	nowMs := start.UnixMilli()
 	result := &TagRefreshResult{}
 
 	account := LoadAdminAccount(s.db)
@@ -273,94 +349,235 @@ func (s *TagMaintainService) refreshAllTagsLocked() (*TagRefreshResult, error) {
 	}
 	ehSetting := loadEHSetting(s.db, LoadAdminUserID(s.db))
 
+	query := s.db.Where("g_id != '' AND token != '' AND file_missing = ? AND removed_status = ?", false, false)
+	if !forceAll {
+		query = query.Where("next_tag_refresh_at = 0 OR next_tag_refresh_at <= ?", nowMs)
+	}
+
 	var comics []models.OfflineComic
-	if err := s.db.Where("g_id != '' AND file_missing = ?", false).Find(&comics).Error; err != nil {
+	if err := query.Find(&comics).Error; err != nil {
 		s.setProgress(TagMaintainProgress{Status: "error", Type: "refresh", Message: "读取离线漫画失败"})
 		return nil, fmt.Errorf("读取离线漫画失败: %v", err)
 	}
 
 	result.Total = len(comics)
-	s.setProgress(TagMaintainProgress{Status: "running", Type: "refresh", Total: len(comics), StartedAt: start.UnixMilli(), Message: "开始刷新 Tag…"})
-	log.Printf("%s [tagm] 开始 Tag 刷新：共 %d 个含 gid 漫画", dlLogTag, len(comics))
+	if len(comics) == 0 {
+		setting := LoadTagMaintainSetting(s.db)
+		setting.LastDailyRunAt = nowMs
+		_ = s.db.Model(setting).Update("last_daily_run_at", setting.LastDailyRunAt).Error
+		s.setProgress(TagMaintainProgress{
+			Status:    "success",
+			Type:      "refresh",
+			StartedAt: start.UnixMilli(),
+			Message:   "暂无到期需要刷新的漫画",
+		})
+		return result, nil
+	}
 
-	for i := range comics {
-		c := &comics[i]
-		// 进度更新
-		s.mu.Lock()
-		s.progress.Done = i + 1
-		s.progress.Message = fmt.Sprintf("刷新 %q …", c.Title)
-		s.mu.Unlock()
+	modeLabel := "到期刷新"
+	if forceAll {
+		modeLabel = "全量刷新"
+	}
+	s.setProgress(TagMaintainProgress{
+		Status:    "running",
+		Type:      "refresh",
+		Total:     len(comics),
+		StartedAt: start.UnixMilli(),
+		Message:   fmt.Sprintf("开始 %s（%d 本）…", modeLabel, len(comics)),
+	})
+	log.Printf("%s [tagm] 开始 Tag %s：共 %d 个到期/待查漫画（gdata 25合1）", dlLogTag, modeLabel, len(comics))
 
-		if c.GID == "" {
-			result.Skipped++
-			continue
+	consecutiveBatchErr := 0
+	for batchStart := 0; batchStart < len(comics); batchStart += gdataMaxBatchSize {
+		batchEnd := batchStart + gdataMaxBatchSize
+		if batchEnd > len(comics) {
+			batchEnd = len(comics)
+		}
+		batch := comics[batchStart:batchEnd]
+
+		refs := make([]GDataGalleryRef, 0, len(batch))
+		for i := range batch {
+			refs = append(refs, GDataGalleryRef{
+				GID:   strings.TrimSpace(batch[i].GID),
+				Token: strings.TrimSpace(batch[i].Token),
+			})
 		}
 
-		detail, err := s.ehService.FetchGalleryDetail(account, c.GID, c.Token, ehSetting)
-		if err != nil || detail == nil {
-			log.Printf("%s [tagm] 漫画 %q(gid=%s) 详情拉取失败（跳过）: %v", dlWarnTag, c.Title, c.GID, err)
-			result.Skipped++
-			// 限流退避（与 CheckUpdates 一致）
-			time.Sleep(1200 * time.Millisecond)
+		items, err := s.fetchGDataBatch(account, refs, ehSetting)
+		if err != nil {
+			var rateErr *ErrRateLimited
+			var sessErr *ErrEHSession
+			if errors.As(err, &rateErr) || errors.As(err, &sessErr) {
+				msg := fmt.Sprintf("触发 E 站风控/会话异常，已安全中止（已处理 %d/%d）: %v", batchStart, result.Total, err)
+				log.Printf("%s [tagm] %s", dlErrTag, msg)
+				s.setProgress(TagMaintainProgress{
+					Status:    "error",
+					Type:      "refresh",
+					Done:      batchStart,
+					Total:     result.Total,
+					Updated:   result.Updated,
+					Failed:    result.Skipped,
+					StartedAt: start.UnixMilli(),
+					Message:   msg,
+				})
+				return result, err
+			}
+
+			consecutiveBatchErr++
+			result.Skipped += len(batch)
+			log.Printf("%s [tagm] 批次 %d-%d 拉取失败（连续 %d/%d）: %v", dlWarnTag, batchStart+1, batchEnd, consecutiveBatchErr, maxConsecutiveBatchErr, err)
+			if consecutiveBatchErr >= maxConsecutiveBatchErr {
+				msg := fmt.Sprintf("连续 %d 个批次拉取失败，已熔断中止（已处理 %d/%d）: %v", consecutiveBatchErr, batchEnd, result.Total, err)
+				s.setProgress(TagMaintainProgress{
+					Status:    "error",
+					Type:      "refresh",
+					Done:      batchEnd,
+					Total:     result.Total,
+					Updated:   result.Updated,
+					Failed:    result.Skipped,
+					StartedAt: start.UnixMilli(),
+					Message:   msg,
+				})
+				return result, err
+			}
+			s.updateRunProgress(batchEnd, result, fmt.Sprintf("批次 %d-%d 失败，继续下一批…", batchStart+1, batchEnd))
+			if batchEnd < len(comics) && s.batchInterval > 0 {
+				time.Sleep(s.batchInterval)
+			}
 			continue
 		}
+		consecutiveBatchErr = 0
 
-		// ── 顺带补齐发布时间（问题2）：外部导入的画廊本地 metadata 无 publishTime，
-		//    用本次拉取的 E 站详情 Posted 字段解析并回写 published_at，无需额外请求 ──
-		writeCommunityRating(s.db, c, detail.Rating)
-		if c.PublishedAt == nil && detail.UpdatedAt != "" {
-			if pt := parsePublishTime(detail.UpdatedAt); pt != nil {
-				if err := s.db.Model(c).Update("published_at", *pt).Error; err != nil {
-					log.Printf("%s [tagm] 漫画 %q 补写发布时间失败: %v", dlWarnTag, c.Title, err)
-				} else {
-					c.PublishedAt = pt
-					result.PublishedBackfilled++
+		itemByGID := make(map[string]GDataItem, len(items))
+		for _, item := range items {
+			if item.GID > 0 {
+				itemByGID[strconv.FormatInt(item.GID, 10)] = item
+			}
+		}
+
+		now := time.Now()
+		nowUnixMs := now.UnixMilli()
+		for i := range batch {
+			c := &batch[i]
+			item, ok := itemByGID[strings.TrimSpace(c.GID)]
+			if !ok || item.Error != "" || item.Expunged {
+				result.Skipped++
+				continue
+			}
+
+			// 顺带回填社区评分与发布时间
+			if r, parseErr := strconv.ParseFloat(strings.TrimSpace(item.Rating), 64); parseErr == nil && r > 0 {
+				writeCommunityRating(s.db, c, r)
+			}
+			if c.PublishedAt == nil && item.Posted != "" {
+				if sec, parseErr := strconv.ParseInt(strings.TrimSpace(item.Posted), 10, 64); parseErr == nil && sec > 0 {
+					pt := time.Unix(sec, 0)
+					if err := s.db.Model(c).Update("published_at", pt).Error; err != nil {
+						log.Printf("%s [tagm] 漫画 %q 补写发布时间失败: %v", dlWarnTag, c.Title, err)
+					} else {
+						c.PublishedAt = &pt
+						result.PublishedBackfilled++
+					}
 				}
 			}
-		}
 
-		// 刷新规则：剔除用户删除过的 online tag
-		newOnline := filterRemovedTags(detail.Tags, UnmarshalTagSlice(c.OfflineRemoveTags))
-
-		oldOnline := UnmarshalTagSlice(c.OnlineTags)
-		changed := !sameTagSet(oldOnline, newOnline)
-
-		c.OnlineTags = MarshalTagSlice(newOnline)
-		if changed {
-			c.LastTagRefreshAt = time.Now().UnixMilli()
-			c.TagRefreshCount++
-			c.UpdatedAt = time.Now()
-			if err := s.db.Model(c).Updates(map[string]interface{}{
-				"online_tags":         c.OnlineTags,
-				"last_tag_refresh_at": c.LastTagRefreshAt,
-				"tag_refresh_count":   c.TagRefreshCount,
-				"updated_at":          c.UpdatedAt,
-			}).Error; err != nil {
-				log.Printf("%s [tagm] 保存漫画 %s tag 刷新失败: %v", dlErrTag, c.ID, err)
-			} else {
-				result.Updated++
+			// 空 tag 保护：接口返回空 tags 时绝不覆写已有 online_tags
+			rawTags := normalizeTags(item.Tags)
+			if len(rawTags) == 0 {
+				s.incNoTags()
+				result.Skipped++
+				_ = s.db.Model(c).Update("last_tag_refresh_at", nowUnixMs).Error
+				continue
 			}
-		} else {
-			// 无变化也记录刷新时间（刷新计数不计）
-			c.LastTagRefreshAt = time.Now().UnixMilli()
-			_ = s.db.Model(c).Update("last_tag_refresh_at", c.LastTagRefreshAt).Error
-			result.Unchanged++
+
+			offlineRemove := UnmarshalTagSlice(c.OfflineRemoveTags)
+			newOnline := filterRemovedTags(rawTags, offlineRemove)
+			if len(newOnline) == 0 && len(offlineRemove) == 0 {
+				s.incNoTags()
+				result.Skipped++
+				continue
+			}
+
+			oldOnline := UnmarshalTagSlice(c.OnlineTags)
+			changed := !sameTagSet(oldOnline, newOnline)
+			nextAt, newStreak := calcNextTagRefreshAt(c, changed, now)
+
+			c.LastTagRefreshAt = nowUnixMs
+			c.TagUnchangedStreak = newStreak
+			c.NextTagRefreshAt = nextAt
+
+			if changed {
+				c.OnlineTags = MarshalTagSlice(newOnline)
+				c.TagRefreshCount++
+				c.UpdatedAt = now
+				if err := s.db.Model(c).Updates(map[string]interface{}{
+					"online_tags":          c.OnlineTags,
+					"last_tag_refresh_at":  c.LastTagRefreshAt,
+					"tag_refresh_count":    c.TagRefreshCount,
+					"tag_unchanged_streak": c.TagUnchangedStreak,
+					"next_tag_refresh_at":  c.NextTagRefreshAt,
+					"updated_at":           c.UpdatedAt,
+				}).Error; err != nil {
+					log.Printf("%s [tagm] 保存漫画 %s tag 刷新失败: %v", dlErrTag, c.ID, err)
+					result.Skipped++
+				} else {
+					result.Updated++
+				}
+			} else {
+				if err := s.db.Model(c).Updates(map[string]interface{}{
+					"last_tag_refresh_at":  c.LastTagRefreshAt,
+					"tag_unchanged_streak": c.TagUnchangedStreak,
+					"next_tag_refresh_at":  c.NextTagRefreshAt,
+				}).Error; err != nil {
+					log.Printf("%s [tagm] 更新漫画 %s 冷却状态失败: %v", dlWarnTag, c.ID, err)
+				}
+				result.Unchanged++
+			}
 		}
-		// 限流退避
-		time.Sleep(1200 * time.Millisecond)
+
+		s.updateRunProgress(batchEnd, result, fmt.Sprintf("已处理 %d / %d 本…", batchEnd, result.Total))
+		if batchEnd < len(comics) && s.batchInterval > 0 {
+			time.Sleep(s.batchInterval)
+		}
 	}
 
 	result.ElapsedSec = time.Since(start).Seconds()
 
-	// 更新设置里的最近执行时间
 	setting := LoadTagMaintainSetting(s.db)
 	setting.LastDailyRunAt = time.Now().UnixMilli()
 	_ = s.db.Model(setting).Update("last_daily_run_at", setting.LastDailyRunAt).Error
 
-	s.setProgress(TagMaintainProgress{Status: "success", Type: "refresh", Done: result.Total, Total: result.Total, Updated: result.Updated,
-		Message: fmt.Sprintf("刷新完成：更新 %d，无变化 %d，跳过 %d，补写发布时间 %d", result.Updated, result.Unchanged, result.Skipped, result.PublishedBackfilled), StartedAt: start.UnixMilli()})
-	log.Printf("%s [tagm] Tag 刷新完成：更新 %d / 无变化 %d / 跳过 %d / 补写发布时间 %d，耗时 %.1fs", dlLogTag, result.Updated, result.Unchanged, result.Skipped, result.PublishedBackfilled, result.ElapsedSec)
+	noTagsCount := s.GetProgress().NoTags
+	msg := fmt.Sprintf("刷新完成：更新 %d，无变化 %d，跳过 %d（空tag %d），补写发布时间 %d",
+		result.Updated, result.Unchanged, result.Skipped, noTagsCount, result.PublishedBackfilled)
+	s.setProgress(TagMaintainProgress{
+		Status:    "success",
+		Type:      "refresh",
+		Done:      result.Total,
+		Total:     result.Total,
+		Updated:   result.Updated,
+		Failed:    result.Skipped,
+		NoTags:    noTagsCount,
+		Message:   msg,
+		StartedAt: start.UnixMilli(),
+	})
+	log.Printf("%s [tagm] %s，耗时 %.1fs", dlLogTag, msg, result.ElapsedSec)
 	return result, nil
+}
+
+func (s *TagMaintainService) incNoTags() {
+	s.mu.Lock()
+	s.progress.NoTags++
+	s.mu.Unlock()
+}
+
+func (s *TagMaintainService) updateRunProgress(done int, result *TagRefreshResult, message string) {
+	s.mu.Lock()
+	s.progress.Done = done
+	s.progress.Updated = result.Updated
+	s.progress.Failed = result.Skipped
+	s.progress.Message = message
+	s.mu.Unlock()
 }
 
 func sameTagSet(a, b []string) bool {
@@ -384,8 +601,8 @@ func sameTagSet(a, b []string) bool {
 // 数据迁移：旧 Tags → OnlineTags
 // ─────────────────────────────────────────────────────────────
 
-// MigrateLegacyTags 将旧 Tags 字段迁移到 OnlineTags（OnlineTags 为空时）
-// 返回迁移的漫画数。
+// MigrateLegacyTags 将旧 Tags 字段迁移/自愈回填到 OnlineTags（OnlineTags 为空或 "[]" 时）。
+// 排除用户主动删除过 tag 的记录（offline_remove_tags 非空），返回迁移的漫画数。
 func MigrateLegacyTags(db *gorm.DB) (int, error) {
 	var comics []models.OfflineComic
 	if err := db.Find(&comics).Error; err != nil {
@@ -394,7 +611,10 @@ func MigrateLegacyTags(db *gorm.DB) (int, error) {
 	migrated := 0
 	for i := range comics {
 		c := &comics[i]
-		if c.OnlineTags != "" || c.Tags == "" {
+		if len(UnmarshalTagSlice(c.OnlineTags)) > 0 {
+			continue
+		}
+		if len(UnmarshalTagSlice(c.OfflineRemoveTags)) > 0 {
 			continue
 		}
 		oldTags := UnmarshalTagSlice(c.Tags)
@@ -402,14 +622,17 @@ func MigrateLegacyTags(db *gorm.DB) (int, error) {
 			continue
 		}
 		c.OnlineTags = MarshalTagSlice(oldTags)
-		if err := db.Model(c).Update("online_tags", c.OnlineTags).Error; err != nil {
+		if err := db.Model(c).Updates(map[string]interface{}{
+			"online_tags":         c.OnlineTags,
+			"next_tag_refresh_at": int64(0),
+		}).Error; err != nil {
 			log.Printf("%s [tagm] 迁移漫画 %s 旧 Tags 失败: %v", dlErrTag, c.ID, err)
 			continue
 		}
 		migrated++
 	}
 	if migrated > 0 {
-		log.Printf("%s [tagm] 数据迁移完成：%d 个漫画的旧 Tags 已迁移到 OnlineTags", dlLogTag, migrated)
+		log.Printf("%s [tagm] 数据迁移完成：%d 个漫画的旧 Tags 已回填到 OnlineTags", dlLogTag, migrated)
 	}
 	return migrated, nil
 }

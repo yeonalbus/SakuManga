@@ -103,8 +103,10 @@ type OfflineComic struct {
 	OnlineTags        string `gorm:"type:text" json:"onlineTags,omitempty"`        // E站官方 tag JSON 数组（每日刷新覆盖）
 	OfflineAddTags    string `gorm:"type:text" json:"offlineAddTags,omitempty"`    // 本地新增 tag JSON 数组（用户客制化）
 	OfflineRemoveTags string `gorm:"type:text" json:"offlineRemoveTags,omitempty"` // 本地删除的 online tag JSON 数组（刷新略过）
-	LastTagRefreshAt  int64  `json:"lastTagRefreshAt,omitempty"`                   // 上次 Tag 刷新时间戳(ms)
-	TagRefreshCount   int    `json:"tagRefreshCount,omitempty"`                    // 累计刷新次数
+	LastTagRefreshAt   int64  `json:"lastTagRefreshAt,omitempty"`                   // 上次 Tag 刷新时间戳(ms)
+	TagRefreshCount    int    `json:"tagRefreshCount,omitempty"`                    // 累计刷新次数
+	TagUnchangedStreak int    `json:"tagUnchangedStreak,omitempty"`                 // 连续无变化次数（用于动态冷却退避，变化时归 0）
+	NextTagRefreshAt   int64  `json:"nextTagRefreshAt,omitempty"`                   // 下次到期 Tag 刷新时间戳(ms)；0 = 立即到期
 
 	// ── 页面自定义隐藏（剔除汉化组/平台广告页；软删除，不物理删文件）──
 	HiddenPages       string `gorm:"type:text" json:"hiddenPages,omitempty"`     // 隐藏的物理页索引 JSON 数组（0-based 原文件索引，如 [3,20,45]）

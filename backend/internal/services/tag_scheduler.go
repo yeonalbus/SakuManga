@@ -20,9 +20,11 @@ import (
 // StartTagMaintainScheduler 启动 Tag 维护调度器（goroutine 内运行，永不返回）
 func StartTagMaintainScheduler(db *gorm.DB, svc *TagMaintainService) {
 	go func() {
-		// 启动时执行一次旧数据迁移（Tags → OnlineTags）
-		if _, err := MigrateLegacyTags(db); err != nil {
+		// 启动时执行一次旧/空 OnlineTags 迁移自愈（Tags → OnlineTags）
+		if migrated, err := MigrateLegacyTags(db); err != nil {
 			log.Printf("%s [tagm] 旧 Tags 迁移失败: %v", dlErrTag, err)
+		} else if migrated > 0 {
+			XpRebuildAsync("旧/空 OnlineTags 自愈回填")
 		}
 		// Round46：清洗历史 Tag 别名后缀（旧解析把 E-H 显示文本当 key，
 		// 如 "japanese | definition revised please read the wiki"、"cure answer | anna akechi"）。

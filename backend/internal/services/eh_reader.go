@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -108,13 +109,129 @@ type OnlinePagesResult struct {
 	URLs  []string `json:"urls"`
 }
 
-// gdataResponse E 站 gdata JSON API 返回结构（仅解析所需字段）
+// GDataItem E 站 gdata JSON API 单条画廊元数据（在线阅读器与批量 Tag 刷新共用）
+type GDataItem struct {
+	GID      int64    `json:"gid"`
+	Token    string   `json:"token"`
+	Title    string   `json:"title"`
+	TitleJpn string   `json:"title_jpn"`
+	Category string   `json:"category"`
+	Posted   string   `json:"posted"` // Unix 秒时间戳字符串
+	Rating   string   `json:"rating"` // 浮点字符串，如 "4.75"
+	Expunged bool     `json:"expunged"`
+	Tags     []string `json:"tags"`
+	Error    string   `json:"error"` // 单个画廊失败时 E 站返回的错误消息
+}
+
+// gdataResponse E 站 gdata JSON API 返回结构
 type gdataResponse struct {
-	GMetadata []struct {
-		GID   int64    `json:"gid"`
-		Token string   `json:"token"`
-		Tags  []string `json:"tags"`
-	} `json:"gmetadata"`
+	GMetadata []GDataItem `json:"gmetadata"`
+	Error     string      `json:"error"` // 顶层错误（如 IP 封禁 / 参数错误）
+}
+
+// GDataGalleryRef 批量 gdata 查询入参
+type GDataGalleryRef struct {
+	GID   string
+	Token string
+}
+
+const gdataMaxBatchSize = 25
+
+// FetchGalleryGDataBatch 批量调用 E 站 api.php 的 gdata 接口（单次最多 25 本）。
+// 用于 Tag 维护刷新等场景，避免逐本请求 HTML 详情页触发风控。
+func (s *EHService) FetchGalleryGDataBatch(account *models.AccountSetting, refs []GDataGalleryRef, setting *models.EHSetting) ([]GDataItem, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	client, err := s.BuildClient(account)
+	if err != nil {
+		return nil, err
+	}
+	baseURL := GetBaseURL(account, setting)
+	return s.fetchGalleryGDataBatchWithClient(client, baseURL, refs)
+}
+
+func (s *EHService) fetchGalleryGDataBatchWithClient(client *http.Client, baseURL string, refs []GDataGalleryRef) ([]GDataItem, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	if len(refs) > gdataMaxBatchSize {
+		refs = refs[:gdataMaxBatchSize]
+	}
+
+	gidList := make([][]interface{}, 0, len(refs))
+	for _, ref := range refs {
+		gidNum, err := strconv.ParseInt(strings.TrimSpace(ref.GID), 10, 64)
+		if err != nil || gidNum <= 0 || strings.TrimSpace(ref.Token) == "" {
+			continue
+		}
+		gidList = append(gidList, []interface{}{gidNum, strings.TrimSpace(ref.Token)})
+	}
+	if len(gidList) == 0 {
+		return nil, nil
+	}
+
+	payloadBytes, err := json.Marshal(map[string]interface{}{
+		"method":    "gdata",
+		"gidlist":   gidList,
+		"namespace": 1,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	apiURL := strings.TrimSuffix(baseURL, "/") + "/api.php"
+	req, err := http.NewRequest("POST", apiURL, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return nil, err
+	}
+	// 关键：E-Hentai API 要求 Content-Type 不能是 application/json，否则返回空响应
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", ehReaderUserAgent)
+	req.Header.Set("Referer", baseURL)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		body := readBodyLimited(resp)
+		if gErr := classifyUnavailableOrSession(body, resp.StatusCode); gErr != nil {
+			return nil, gErr
+		}
+		return nil, fmt.Errorf("gdata 响应状态异常: %d", resp.StatusCode)
+	}
+
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" && strings.HasPrefix(ct, "image/") {
+		return nil, &ErrEHSession{}
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	bodyStr := string(body)
+	if gErr := classifyUnavailableOrSession(bodyStr, resp.StatusCode); gErr != nil {
+		return nil, gErr
+	}
+
+	var data gdataResponse
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, fmt.Errorf("gdata 响应解析失败: %v | body: %s", err, truncateForLog(bodyStr, 300))
+	}
+	if data.Error != "" {
+		if gErr := classifyUnavailableOrSession(data.Error, resp.StatusCode); gErr != nil {
+			return nil, gErr
+		}
+		return nil, fmt.Errorf("gdata 返回错误: %s", data.Error)
+	}
+	if len(data.GMetadata) == 0 {
+		return nil, fmt.Errorf("gdata 未返回画廊元数据 | body: %s", truncateForLog(bodyStr, 300))
+	}
+	return data.GMetadata, nil
 }
 
 // FetchOnlinePageUrls 获取在线画廊每页的「原图 URL」列表
